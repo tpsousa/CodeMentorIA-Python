@@ -1,0 +1,50 @@
+services:
+  mentor-api:
+    build: .
+    container_name: mentor_api_container
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Dentro da rede do Docker, o host é o nome do serviço ("postgres" e "redis")
+      - DATABASE_URL=postgresql://mentor:mentor123@postgres:5432/mentor_db
+      - REDIS_URL=redis://redis:6379/0
+    volumes:
+      # Espelha seu código local no contêiner (hot-reload ao editar!)
+      - .:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: mentor_postgres_container
+    environment:
+      - POSTGRES_USER=mentor
+      - POSTGRES_PASSWORD=mentor123
+      - POSTGRES_DB=mentor_db
+    ports:
+      - "5432:5432" # Opcional: só se quiser acessar pelo DBeaver/psql na sua máquina
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mentor -d mentor_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: mentor_redis_container
+    ports:
+      - "6379:6379" # Opcional: só se quiser inspecionar fora do Docker
+    volumes:
+      - redisdata:/data
+
+volumes:
+  pgdata:
+  redisdata:
