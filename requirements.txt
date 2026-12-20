@@ -1,2 +1,5 @@
 uvicorn
-fastapi
+fastapi[standard]
+openai[standard]
+openai
+pydantic

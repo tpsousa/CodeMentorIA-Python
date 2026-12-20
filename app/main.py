@@ -1,9 +1,12 @@
-
+import os
 from enum import Enum
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Path, Query, status
+from fastapi import FastAPI, HTTPException, Path, Query, status, Request
+from fastapi.responses import JSONResponse
+from openai import APIError,AsyncOpenAI
 from pydantic import BaseModel, Field
+
 
 app = FastAPI (
 
@@ -12,6 +15,89 @@ app = FastAPI (
     version = "0.1.0",
 )
 
+#modelo de exception
+class ErroServicoIA(Exception) : 
+  def __init__ (self, motivo : str) :
+    self.motivo = motivo
+
+@app.exception_handler(ErroServicoIA)
+async def tratar_erro_ia (request : Request, exc : ErroServicoIA):
+
+  return JSONResponse (
+
+    status_code=status.HTTP_502_BAD_GATEWAY,
+    content = {"detail" : f"O servico de IA falhou : {exc.motivo}"}
+  )
+
+
+
+URL_BASE_IA = "https://opencode.ai/zen/v1"
+
+#cria uma variavel de ambiente que guarda o modelo padrao
+MODELO_PADRAO = os.getenv("MODELO_AI", "deepseek-v4.1-flash")
+
+MODELOS_PERMITIDOS = {
+
+  "deepseek-v4.1-flash",
+
+}
+
+SISTEMA_PADRAO = (
+
+  "Voce é o mentor, um assistente de estudos de programacao."
+  "Responda de forma clara didatica,em portugues do Brasil"
+  "a menos que pecam outro idioma"
+)
+
+def obter_cliente() -> AsyncOpenAI :
+  chave = os.getenv("OPENCODE_API_KEY")
+  if not chave : 
+    raise ErroServicoIA("a variavel de OPENCODE_AI_KEY nao está configurada")
+  return AsyncOpenAI (api_key = chave , base_url= URL_BASE_IA)
+
+#verificar se está tudo certo com o modelo
+#se n tiver modelo explicito,retorna o modelo padrao
+#se n for o modelo padrao,verifica modelos permitidos
+#se n cair em nenhum desses casos,dispara um http exception
+def resolver_modelo(modelo : str | None) -> str :
+  if modelo is None : 
+    return MODELO_PADRAO
+
+  if modelo != MODELO_PADRAO and modelo not in MODELOS_PERMITIDOS :
+
+    raise HTTPException (
+      status_code=status.HTTP_400_BAD_REQUEST,
+      detail = f"Model '{modelo}' não permitido",
+    )
+
+  return modelo
+
+async def perguntar_ia(
+
+    mensagens : list[dict],
+    sistema : str = SISTEMA_PADRAO,
+    modelo : str | None = None,
+    max_tokens : int = 1500,
+) -> str:
+
+  cliente = obter_cliente() 
+
+  try :
+
+    resposta = await cliente.chat.completions.create(
+
+      model = resolver_modelo(modelo),
+      max_tokens = max_tokens,
+      messages = [{"role" : "system", "content" : sistema}, *mensagens]
+    )
+
+  except APIError as erro:
+
+    raise ErroServicoIA(str(erro)[:300]) from erro
+  return resposta.choices[0].message.content or ""
+
+
+  
 @app.get("/")
 def raiz () : 
  return {"mensagem" : "Mentor API no ar!"}
@@ -20,9 +106,28 @@ def raiz () :
 def saude ():
  return {"status"  : "ok"}
 
-@app.get("/ia")
-def isConnected() :
- return {"status" : "false"}
+@app.get("/ia", tags=["ia"])
+def status_ia() :
+  return {
+
+    "chave_configurada": bool(os.getenv("OPENCODE_API_KEY")),
+    "modelo_padrao" : MODELO_PADRAO,
+    "modelos_permitidos" : sorted (MODELOS_PERMITIDOS)
+
+  }
+
+@app.get("/ia/modelos", tags=["ia"])
+async def list_modelos ():
+
+  cliente = obter_cliente()
+  try :
+
+    modelos = await cliente.models.list()
+
+  except APIError as erro : 
+    raise ErroServicoIA(str(erro)[:300]) from erro
+  return {"modelos" : sorted (m.id for m in modelos.data)}
+  
 
 
 @app.get("/sobre")
@@ -127,16 +232,20 @@ class PedidoResumo(BaseModel) :
   texto : str = Field(min_length=20 , max_length=20000, description="Texto a ser resumido")
   max_palavras : int = Field(default=100 , ge = 10, le = 500)
   idioma : str = Field(default="pt-br" , pattern = r"^[a-z]{2}(-[a-z]{2})?$")
+  modelo : str | None = Field(default=None, description="Modelo de IA (opcional)")
 
 class RespostaResumo (BaseModel) : 
-
-  texto : str
+  tamanho_original : int
   max_palavras : int
-  prompt_planejado : str
+  modelo : str
+  resumo : str
 
-@app.post("/resumir", status_code=status.HTTP_200_OK, tags = ["resumo"],responses = {400 : {"description" : "Texto curto demais"}})
+@app.post("/resumir", status_code=status.HTTP_200_OK, tags = ["resumo"],responses = { 400: {"description": "Texto curto demais ou modelo não permitido"},
+        502: {"description": "Falha no serviço de IA"},})
 
-def resumir (pedido : PedidoResumo) -> RespostaResumo:
+
+#funcao principal :
+async def resumir (pedido : PedidoResumo) -> RespostaResumo:
 
   total_palavras = len(pedido.texto.split())
 
@@ -148,17 +257,26 @@ def resumir (pedido : PedidoResumo) -> RespostaResumo:
       status_code=status.HTTP_400_BAD_REQUEST, detail= "o texto precisa ter pelo menos 5 palavras."
     )
 
-  
+  modelo = resolver_modelo(pedido.modelo)
+
+  prompt = (
+
+    f"Resuma o texto abaixo até {pedido.max_palavras} palavras"
+    f"em {pedido.idioma}. Responda apenas o resumo. \n\n"
+    f"{pedido.texto}"
+  )
+
+  resumo = await perguntar_ia (
+
+    [{"role" : "user" , "content" : prompt}],
+    modelo= modelo
+  )
   return {
 
     "tamanho_original" : total_palavras,
     "max_palavras" : pedido.max_palavras,
-    "recebido " : pedido,
-    "prompt_planejado" : (
-
-      f"Resuma o texto abaixo ate {pedido.max_palavras}"
-      f"em {pedido.idioma} : \n\n{pedido.texto}"
-    ),
+    "modelo" : modelo,
+    "resumo" : resumo,
   }
 
 
@@ -193,7 +311,7 @@ def explicar_codigo(
 
   return  {
 
-    "linguagem " : linguagem, 
+    "linguagem" : linguagem, 
     "detalhado"  : detalhado,
     "pedido" : pedido,
   }
@@ -227,7 +345,7 @@ class RespostaQuiz (BaseModel) :
   prompt_planejado : str
 
 
-@app.post("/quiz",  status_code = status.HTTP_201_CREATED, tags =[ "quiz "])
+@app.post("/quiz",  status_code = status.HTTP_201_CREATED, tags =[ "quiz"])
 def pedido_quiz (pedido_quiz : PedidoQuiz) -> RespostaQuiz :
 
   prompt = (
