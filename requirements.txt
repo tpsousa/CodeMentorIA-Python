@@ -3,3 +3,6 @@ fastapi[standard]
 openai[standard]
 openai
 pydantic
+
+https://opencode.ai/zen/v1
+deepseek-v4.1-flash

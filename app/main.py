@@ -1,4 +1,7 @@
-import os
+from functools import lru_cache
+
+from fastapi import Depends
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from enum import Enum
 from typing import Annotated, Literal
 
@@ -30,18 +33,6 @@ async def tratar_erro_ia (request : Request, exc : ErroServicoIA):
   )
 
 
-
-URL_BASE_IA = "https://opencode.ai/zen/v1"
-
-#cria uma variavel de ambiente que guarda o modelo padrao
-MODELO_PADRAO = os.getenv("MODELO_AI", "deepseek-v4.1-flash")
-
-MODELOS_PERMITIDOS = {
-
-  "deepseek-v4.1-flash",
-
-}
-
 SISTEMA_PADRAO = (
 
   "Voce é o mentor, um assistente de estudos de programacao."
@@ -49,55 +40,68 @@ SISTEMA_PADRAO = (
   "a menos que pecam outro idioma"
 )
 
-def obter_cliente() -> AsyncOpenAI :
-  chave = os.getenv("OPENCODE_API_KEY")
-  if not chave : 
-    raise ErroServicoIA("a variavel de OPENCODE_AI_KEY nao está configurada")
-  return AsyncOpenAI (api_key = chave , base_url= URL_BASE_IA)
+class Configuracoes(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-#verificar se está tudo certo com o modelo
-#se n tiver modelo explicito,retorna o modelo padrao
-#se n for o modelo padrao,verifica modelos permitidos
-#se n cair em nenhum desses casos,dispara um http exception
-def resolver_modelo(modelo : str | None) -> str :
-  if modelo is None : 
-    return MODELO_PADRAO
+    opencode_api_key: str = ""
+    modelo_ia: str = "deepseek-v4.1-flash"
+    url_base_ia: str = "https://opencode.ai/zen/v1"
+    modelos_permitidos: set[str] = {"deepseek-v4.1-flash"}
 
-  if modelo != MODELO_PADRAO and modelo not in MODELOS_PERMITIDOS :
 
-    raise HTTPException (
-      status_code=status.HTTP_400_BAD_REQUEST,
-      detail = f"Model '{modelo}' não permitido",
-    )
+@lru_cache
+def obter_configuracoes() -> Configuracoes:
+    return Configuracoes()
 
-  return modelo
+
+ConfigDep = Annotated[Configuracoes, Depends(obter_configuracoes)]
+
+
+@lru_cache
+def _criar_cliente(chave: str, url: str) -> AsyncOpenAI:
+    return AsyncOpenAI(api_key=chave, base_url=url)
+
+
+def obter_cliente(config: ConfigDep) -> AsyncOpenAI:
+    if not config.opencode_api_key:
+        raise ErroServicoIA("a variável OPENCODE_API_KEY não está configurada")
+    return _criar_cliente(config.opencode_api_key, config.url_base_ia)
+
+
+ClienteDep = Annotated[AsyncOpenAI, Depends(obter_cliente)]
+
+
+def resolver_modelo(config: Configuracoes, modelo: str | None) -> str:
+    if modelo is None:
+        return config.modelo_ia
+    if modelo != config.modelo_ia and modelo not in config.modelos_permitidos:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Modelo '{modelo}' não permitido.",
+        )
+    return modelo
+
 
 async def perguntar_ia(
-
-    mensagens : list[dict],
-    sistema : str = SISTEMA_PADRAO,
-    modelo : str | None = None,
-    max_tokens : int = 1500,
+    cliente: AsyncOpenAI,
+    config: Configuracoes,
+    mensagens: list[dict],
+    sistema: str = SISTEMA_PADRAO,
+    modelo: str | None = None,
+    max_tokens: int = 1500,
 ) -> str:
+    try:
+        resposta = await cliente.chat.completions.create(
+            model=resolver_modelo(config, modelo),
+            max_tokens=max_tokens,
+            messages=[{"role": "system", "content": sistema}, *mensagens],
+        )
+    except APIError as erro:
+        raise ErroServicoIA(str(erro)[:300]) from erro
 
-  cliente = obter_cliente() 
-
-  try :
-
-    resposta = await cliente.chat.completions.create(
-
-      model = resolver_modelo(modelo),
-      max_tokens = max_tokens,
-      messages = [{"role" : "system", "content" : sistema}, *mensagens]
-    )
-
-  except APIError as erro:
-
-    raise ErroServicoIA(str(erro)[:300]) from erro
-  return resposta.choices[0].message.content or ""
+    return resposta.choices[0].message.content or ""
 
 
-  
 @app.get("/")
 def raiz () : 
  return {"mensagem" : "Mentor API no ar!"}
@@ -106,15 +110,14 @@ def raiz () :
 def saude ():
  return {"status"  : "ok"}
 
-@app.get("/ia", tags=["ia"])
-def status_ia() :
-  return {
+@app.get("/ia/modelos", tags=["ia"])
+async def listar_modelos(cliente: ClienteDep):
+    try:
+        modelos = await cliente.models.list()
+    except APIError as erro:
+        raise ErroServicoIA(str(erro)[:300]) from erro
 
-    "chave_configurada": bool(os.getenv("OPENCODE_API_KEY")),
-    "modelo_padrao" : MODELO_PADRAO,
-    "modelos_permitidos" : sorted (MODELOS_PERMITIDOS)
-
-  }
+    return {"modelos": sorted(m.id for m in modelos.data)}
 
 @app.get("/ia/modelos", tags=["ia"])
 async def list_modelos ():
@@ -245,7 +248,9 @@ class RespostaResumo (BaseModel) :
 
 
 #funcao principal :
-async def resumir (pedido : PedidoResumo) -> RespostaResumo:
+async def resumir (pedido: PedidoResumo,
+    cliente: ClienteDep,
+    config: ConfigDep,) -> RespostaResumo:
 
   total_palavras = len(pedido.texto.split())
 
@@ -257,7 +262,7 @@ async def resumir (pedido : PedidoResumo) -> RespostaResumo:
       status_code=status.HTTP_400_BAD_REQUEST, detail= "o texto precisa ter pelo menos 5 palavras."
     )
 
-  modelo = resolver_modelo(pedido.modelo)
+  modelo = resolver_modelo(config, pedido.modelo)
 
   prompt = (
 
@@ -266,11 +271,13 @@ async def resumir (pedido : PedidoResumo) -> RespostaResumo:
     f"{pedido.texto}"
   )
 
-  resumo = await perguntar_ia (
-
-    [{"role" : "user" , "content" : prompt}],
-    modelo= modelo
-  )
+  resumo = await perguntar_ia(
+        cliente,
+        config,
+        [{"role": "user", "content": prompt}],
+        modelo=modelo,
+    )
+  
   return {
 
     "tamanho_original" : total_palavras,
@@ -284,37 +291,63 @@ class Mensagem (BaseModel):
 
  papel : Literal ["usuario", "assistente"]
  conteudo : str = Field(min_length=1)
+class PedidoChat(BaseModel):
+    nivel: Nivel = Nivel.iniciante
+    historico: list[Mensagem] = []
+    pergunta: str = Field(min_length=2, max_length=2000)
+    modelo: str | None = Field(default=None, description="Modelo de IA (opcional)")
 
-class PedidoChat (BaseModel):
-  nivel : Nivel = Nivel.iniciante
-  historico : list[Mensagem] = []
-  pergunta : str = Field(min_length= 2, max_length= 2000)
 
-@app.post("/chat")
-def chat (pedido : PedidoChat):
+class RespostaChat(BaseModel):
+    resposta: str
+    modelo: str
+    total_mensagens: int
 
-  return  {
 
-    "total_mensagens" : len(pedido.historico) + 1,
-    "nivel" : pedido.nivel, 
-    "pergunta" : pedido.pergunta,
+ESTILOS = {
+    Nivel.iniciante: "Explicações simples, com analogias.",
+    Nivel.intermediario: "Explicações diretas, com exemplos de código.",
+    Nivel.avancado: "Explicações técnicas e detalhadas.",
+}
 
-  }
+PAPEIS = {"usuario": "user", "assistente": "assistant"}
 
-@app.post("/explicar-codigo/{linguagem}")
-def explicar_codigo(
 
-  linguagem : str,
-  pedido : PedidoResumo,
-  detalhado : bool = False,
-):
+@app.post(
+    "/chat",
+    tags=["chat"],
+    responses={
+        400: {"description": "Modelo não permitido"},
+        502: {"description": "Falha no serviço de IA"},
+    },
+)
+async def chat( pedido: PedidoChat,
+    cliente: ClienteDep,
+    config: ConfigDep,) -> RespostaChat:
 
-  return  {
+    modelo = resolver_modelo(config, pedido.modelo)
 
-    "linguagem" : linguagem, 
-    "detalhado"  : detalhado,
-    "pedido" : pedido,
-  }
+    mensagens = [
+        {"role": PAPEIS[m.papel], "content": m.conteudo}
+        for m in pedido.historico
+    ]
+    mensagens.append({"role": "user", "content": pedido.pergunta})
+
+    sistema = f"{SISTEMA_PADRAO} Estilo de explicação: {ESTILOS[pedido.nivel]}"
+
+    resposta = await perguntar_ia(
+        cliente,
+        config,
+        mensagens,
+        sistema=sistema,
+        modelo=modelo,
+    )
+
+    return {
+        "resposta": resposta,
+        "modelo": modelo,
+        "total_mensagens": len(mensagens),
+    }
 
 
 '''Crie o modelo PedidoQuiz com:
