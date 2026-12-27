@@ -1,3 +1,6 @@
+import json
+
+from fastapi.responses import JSONResponse, StreamingResponse
 from functools import lru_cache
 
 from fastapi import Depends
@@ -101,6 +104,50 @@ async def perguntar_ia(
 
     return resposta.choices[0].message.content or ""
 
+def evento_sse(dados: dict, evento: str | None = None) -> str:
+    texto = f"event: {evento}\n" if evento else ""
+    texto += f"data: {json.dumps(dados, ensure_ascii=False)}\n\n"
+    return texto
+
+
+async def abrir_stream(
+    cliente: AsyncOpenAI,
+    config: Configuracoes,
+    mensagens: list[dict],
+    sistema: str,
+    modelo: str,
+    max_tokens: int = 1500,
+):
+    try:
+        return await cliente.chat.completions.create(
+            model=modelo,
+            max_tokens=max_tokens,
+            stream=True,
+            messages=[{"role": "system", "content": sistema}, *mensagens],
+        )
+    except APIError as erro:
+        raise ErroServicoIA(str(erro)[:300]) from erro
+
+
+async def gerar_eventos(stream, modelo: str):
+    try:
+        async for pedaco in stream:
+            if not pedaco.choices:
+                continue
+            texto = pedaco.choices[0].delta.content
+            if texto:
+                yield evento_sse({"texto": texto})
+        yield evento_sse({"modelo": modelo}, evento="fim")
+    except APIError as erro:
+        yield evento_sse({"detail": str(erro)[:300]}, evento="erro")
+    finally:
+        await stream.close()
+
+async def parametros_listagem(limite: Annotated[int, Query(ge=1, le=100)] = 10 , busca : str | None = None) :
+   
+   return {"limite": limite, "busca": busca}
+
+ListagemDep = Annotated[dict, Depends(parametros_listagem)]
 
 @app.get("/")
 def raiz () : 
@@ -163,14 +210,14 @@ def descricao_nivel(nivel : Nivel):
   return {"nivel" : nivel, "estilo" : "Explicacoes tecnicas e detalhadas"}
 
 @app.get("/topicos")
-def listar_topicos(limite : int = 10 , busca : str | None = None):
-  topicos = ["decoradores", "async", "pydantic", "testes", "docker", "sql", ]
+@app.get("/topicos")
+def listar_topicos(listagem: ListagemDep):
+    topicos = ["decoradores", "async", "pydantic", "testes", "docker", "sql"]
 
-  if busca :
+    if listagem["busca"]:
+        topicos = [t for t in topicos if listagem["busca"].lower() in t.lower()]
 
-    topicos = [t for t in topicos if busca.lower() in t.lower()]
-
-  return {"limite" : limite, "topicos" : topicos[:limite]}
+    return {"limite": listagem["limite"], "topicos": topicos[: listagem["limite"]]}
 
 @app.get ("/topicos/{topico_id}")
 def detalhar_topico(
@@ -222,6 +269,7 @@ def quiz (nivel : Annotated[Nivel,Path()] , tema : Annotated [str , Query(min_le
     ),
 
   }
+
 
 #como o codementor ele trabalha com textos,resumos,fica inviavel fazer isso por urls
 #é necessario que nos utilizemos um mecanismo em que esses textos vao no corpo da requisicao
@@ -312,6 +360,18 @@ ESTILOS = {
 
 PAPEIS = {"usuario": "user", "assistente": "assistant"}
 
+def preparar_chat(pedido: PedidoChat, config: Configuracoes):
+    modelo = resolver_modelo(config, pedido.modelo)
+
+    mensagens = [
+        {"role": PAPEIS[m.papel], "content": m.conteudo}
+        for m in pedido.historico
+    ]
+    mensagens.append({"role": "user", "content": pedido.pergunta})
+
+    sistema = f"{SISTEMA_PADRAO} Estilo de explicação: {ESTILOS[pedido.nivel]}"
+
+    return modelo, mensagens, sistema
 
 @app.post(
     "/chat",
@@ -325,17 +385,9 @@ async def chat( pedido: PedidoChat,
     cliente: ClienteDep,
     config: ConfigDep,) -> RespostaChat:
 
-    modelo = resolver_modelo(config, pedido.modelo)
+     modelo, mensagens, sistema = preparar_chat(pedido, config)
 
-    mensagens = [
-        {"role": PAPEIS[m.papel], "content": m.conteudo}
-        for m in pedido.historico
-    ]
-    mensagens.append({"role": "user", "content": pedido.pergunta})
-
-    sistema = f"{SISTEMA_PADRAO} Estilo de explicação: {ESTILOS[pedido.nivel]}"
-
-    resposta = await perguntar_ia(
+     resposta = await perguntar_ia(
         cliente,
         config,
         mensagens,
@@ -343,12 +395,36 @@ async def chat( pedido: PedidoChat,
         modelo=modelo,
     )
 
-    return {
+     return {
         "resposta": resposta,
         "modelo": modelo,
         "total_mensagens": len(mensagens),
-    }
+     }
 
+@app.post(
+    "/chat/stream",
+    tags=["chat"],
+    responses={
+        400: {"description": "Modelo não permitido"},
+        502: {"description": "Falha ao iniciar o serviço de IA"},
+    },
+)
+async def chat_stream(
+    pedido: PedidoChat,
+    cliente: ClienteDep,
+    config: ConfigDep,
+):
+    modelo, mensagens, sistema = preparar_chat(pedido, config)
+    stream = await abrir_stream(cliente, config, mensagens, sistema, modelo)
+
+    return StreamingResponse(
+        gerar_eventos(stream, modelo),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 '''Crie o modelo PedidoQuiz com:
 tema: texto obrigatório, entre 2 e 100 caracteres

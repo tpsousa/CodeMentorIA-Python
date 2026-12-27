@@ -6,3 +6,5 @@ pydantic
 
 https://opencode.ai/zen/v1
 deepseek-v4.1-flash
+
+criar o post resumir stream etc
